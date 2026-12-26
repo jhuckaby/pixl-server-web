@@ -21,6 +21,43 @@ var http = require('http');
 var agent_ka = new http.Agent({ keepAlive: true });
 var agent_na = new http.Agent({ keepAlive: false });
 
+function sendMultipartParts(parts, callback, path, method) {
+	// Build the wire body directly so the client cannot discard or rewrite
+	// reserved property names before they reach the server's multipart parser.
+	var boundary = 'pixl-web-multipart-regression';
+	var body = parts.map(function(part) {
+		return '--' + boundary + '\r\nContent-Disposition: form-data; name="' + part.name + '"' +
+			(part.filename ? '; filename="' + part.filename + '"\r\nContent-Type: text/plain' : '') +
+			'\r\n\r\n' + (part.value || 'test value') + '\r\n';
+	}).join('') + '--' + boundary + '--\r\n';
+	
+	request.request('http://127.0.0.1:3020' + (path || '/json'), {
+		method: method || 'POST',
+		headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary },
+		data: Buffer.from(body)
+	}, callback);
+}
+
+function checkReservedMultipartNames(test, is_file) {
+	// Every Object.prototype property is reserved by Tools.MATCH_BAD_KEY.
+	// Test each name separately, including the advisory's __proto__ file part.
+	async.eachSeries(Object.getOwnPropertyNames(Object.prototype), function(name, callback) {
+		var part = { name: name };
+		if (is_file) part.filename = 'example.txt';
+		sendMultipartParts([part], function(err, resp) {
+			test.ok(!err, 'No transport error for reserved name: ' + name);
+			test.ok(resp && (resp.statusCode == 400), 'Reserved name returns HTTP 400: ' + name);
+			callback();
+		});
+	}, function() {
+		// A follow-up request proves the process remains available after rejection.
+		request.get('http://127.0.0.1:3020/json', function(err, resp) {
+			test.ok(!err && resp && (resp.statusCode == 200), 'Server remains available after reserved parts');
+			test.done();
+		});
+	});
+}
+
 process.chdir( __dirname );
 
 var server = new PixlServer({
@@ -612,6 +649,109 @@ module.exports = {
 					test.done();
 				}
 			);
+		},
+		
+		function testMultipartReservedFieldNames(test) {
+			checkReservedMultipartNames(test, false);
+		},
+		
+		function testMultipartReservedFileNames(test) {
+			checkReservedMultipartNames(test, true);
+		},
+		
+		function testMultipartReservedNamesBeforeRouting(test) {
+			// Body validation applies before route lookup and authentication, and
+			// also covers other HTTP methods using the shared multipart parser.
+			async.eachSeries(['POST', 'PUT', 'DELETE'], function(method, callback) {
+				sendMultipartParts([{ name: 'constructor' }], function(err, resp) {
+					test.ok(!err && resp && (resp.statusCode == 400), method + ' rejects reserved name before routing');
+					callback();
+				}, '/missing-multipart-route', method);
+			}, function() { test.done(); });
+		},
+		
+		function testMultipartSafeNamesAndRepeatedFields(test) {
+			// The policy checks exact part names, preserving repeated values,
+			// ordinary field contents and filenames that happen to be reserved words.
+			sendMultipartParts([
+				{ name: 'tag', value: 'first' }, { name: 'tag', value: 'second' },
+				{ name: 'Constructor', value: '__proto__' },
+				{ name: 'prefix_constructor', value: 'constructor' },
+				{ name: 'upload', filename: '__proto__', value: 'file contents' }
+			], function(err, resp, data) {
+				test.ok(!err && resp && (resp.statusCode == 200), 'Safe multipart names remain valid');
+				if (!resp || (resp.statusCode != 200)) return test.done();
+				var json = JSON.parse(data.toString());
+				test.ok(JSON.stringify(json.params.tag) == '["first","second"]', 'Repeated field values are preserved');
+				test.ok(json.params.Constructor == '__proto__', 'Field values and case remain unchanged');
+				test.ok(json.params.prefix_constructor == 'constructor', 'Only exact reserved names are rejected');
+				test.ok(json.files.upload.name == '__proto__', 'Original filenames are not treated as property names');
+				test.done();
+			});
+		},
+		
+		function testMultipartRejectedUploadCleanup(test) {
+			// Rejecting a later part must clean earlier uploads and must not open
+			// files for any following parts in the same request body.
+			var web = this.web_server;
+			var original_temp_dir = web.config.get('temp_dir');
+			var temp_dir = fs.mkdtempSync(Path.join(original_temp_dir, 'pixl-web-rejected-'));
+			web.config.set('temp_dir', temp_dir);
+			
+			sendMultipartParts([
+				{ name: 'before', filename: 'before.txt' },
+				{ name: '__proto__', filename: 'rejected.txt' },
+				{ name: 'after', filename: 'after.txt' }
+			], function(err, resp) {
+				web.config.set('temp_dir', original_temp_dir);
+				test.ok(!err && resp && (resp.statusCode == 400), 'Mixed upload returns HTTP 400');
+				
+				// Formidable unlinks rejected uploads asynchronously. Give that
+				// cleanup time to finish before inspecting our isolated temp directory.
+				var attempts = 100;
+				(function checkCleanup() {
+					fs.readdir(temp_dir, function(err, files) {
+						if (!err && files.length && --attempts) return setTimeout(checkCleanup, 10);
+						test.ok(!err && !files.length, 'Rejected multipart request leaves no upload files');
+						fs.rmdir(temp_dir, function(err) {
+							test.ok(!err, 'Removed isolated upload directory');
+							test.done();
+						});
+					});
+				})();
+			});
+		},
+		
+		function testMultipartIgnoresInheritedParserProperties(test) {
+			// Simulate inherited entries in the parser's output without changing
+			// Object.prototype. Only own fields and files may reach the handler.
+			var Formidable = require('formidable');
+			var original_factory = Formidable.formidable;
+			Formidable.formidable = function(options) {
+				Formidable.formidable = original_factory;
+				var form = original_factory(options);
+				var original_parse = form.parse;
+				form.parse = function(req, callback) {
+					return original_parse.call(this, req, function(err, fields, files) {
+						if (!err) {
+							Object.setPrototypeOf(fields, { inherited_field: ['untrusted'] });
+							Object.setPrototypeOf(files, { inherited_file: files.upload });
+						}
+						callback(err, fields, files);
+					});
+				};
+				return form;
+			};
+			
+			sendMultipartParts([{ name: 'field', value: 'safe' }, { name: 'upload', filename: 'safe.txt' }], function(err, resp, data) {
+				Formidable.formidable = original_factory;
+				test.ok(!err && resp && (resp.statusCode == 200), 'Parser output with inherited entries is handled safely');
+				if (!resp || (resp.statusCode != 200)) return test.done();
+				var json = JSON.parse(data.toString());
+				test.ok(JSON.stringify(Object.keys(json.params)) == '["field"]', 'Only own form fields are copied');
+				test.ok(JSON.stringify(Object.keys(json.files)) == '["upload"]', 'Only own uploaded files are copied');
+				test.done();
+			});
 		},
 		
 		// JSON POST
